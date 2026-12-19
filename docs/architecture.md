@@ -141,6 +141,49 @@ proxy is not a content filter or a trust boundary for upstream data.
 | **Operator credentials** (`gateway` seed, `admin` key) | Proxy environment / deployment secret store | Their holders; a leaked gateway key can burn quota but not move escrow; a leaked admin key can rotate the gateway |
 | **Service registry** (provider, `price_per_call`, `active`) | Contract persistent storage | Any funded account can (re)register a service id with its own auth via `register_service`; `set_service_active` is limited to the recorded provider |
 
+## Contract storage layout and TTL strategy
+
+The `DataKey` variants in `contracts/keylease-core/src/lib.rs` identify the
+contract's stored records. Instance storage has one TTL shared by all its keys;
+persistent storage tracks the TTL of each key independently.
+
+| `DataKey` | Stored value | Storage | TTL bump | Writer entrypoints |
+| --- | --- | --- | --- | --- |
+| `Config` | `Config` (`admin`, `token`, `gateway`, `lease_count`, `paused`) | Instance | `bump_instance_ttl` via `load_config` and `store_config`; this extends the shared instance TTL | `init`, `set_gateway`, `set_paused`, `create_lease` |
+| `PendingAdmin` | `Address` | Instance | `bump_instance_ttl`; reads follow `load_config`, and writes bump the shared instance TTL | `propose_admin` (set); `accept_admin` (remove) |
+| `Service(String)` | `Service` | Persistent | `bump_persistent_ttl` on writes and successful `load_service` reads | `register_service`, `set_service_active`, `create_lease` |
+| `Lease(u64)` | `Lease` | Persistent | `bump_persistent_ttl` on writes and successful `load_lease` reads | `create_lease`, `use_call`, `revoke`, `settle` (`revoke_expired_lease` and `settle_many` delegate to these writers) |
+| `ConsumerLeases(Address)` | `u32` lease count | Persistent | `bump_persistent_ttl` when an existing count is read or when it is written | `create_lease` (append to the consumer index) |
+| `ConsumerLease(Address, u32)` | `u64` lease id at that position | Persistent | `bump_persistent_ttl` on successful reads and writes | `create_lease` (append to the consumer index) |
+
+### Why the TTL thresholds are 7 and 30 days
+
+The contract estimates one ledger at about five seconds:
+`DAY_IN_LEDGERS = 17,280` is therefore roughly one day. `MIN_TTL` is seven days
+(120,960 ledgers), and `EXTEND_TO` is thirty days (518,400 ledgers).
+`extend_ttl(MIN_TTL, EXTEND_TO)` renews an entry to the 30-day target only when
+its remaining lifetime falls below the 7-day threshold. Calling it above that
+threshold is a no-op, so frequently read records do not incur a TTL write on
+every request.
+
+Instance reads or writes extend the shared instance-storage lifetime. Persistent
+records are renewed separately: reading a lease does not renew its service or
+consumer-index entries. The contract bumps a persistent key after writing it
+and after a successful read through its load helper (or index read). Records
+that are not accessed before their TTL expires can still expire; the 30-day
+target is a rolling retention window, not permanent storage.
+
+### Storage compatibility risks
+
+Storage keys and value types are part of the deployed contract state. Removing
+or renaming a `DataKey` variant, changing its key arguments, or changing the
+stored type can leave existing records unreachable or undecodable. This can
+affect configuration and admin access, service and lease records, escrow
+settlement, or consumer lease history. The `upgrade` entrypoint replaces code
+without migrating storage: review every key and stored struct change, provide an
+explicit migration when needed, and test the new wasm against representative
+state from the previous version before upgrading.
+
 ## Attacker model
 
 The threats below are the ones the implementation is designed around. For each

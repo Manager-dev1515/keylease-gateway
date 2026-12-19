@@ -1,4 +1,4 @@
-import { CliError } from './errors.js';
+import { CliError, redactToken } from './errors.js';
 import { TokenVerificationError } from './token.js';
 
 /**
@@ -63,7 +63,7 @@ export function renderError(
   io: { err(line?: string): void },
   json: boolean,
 ): void {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = redactToken(error instanceof Error ? error.message : String(error));
   const code = getErrorCode(error);
   const hint = getErrorHint(error);
 

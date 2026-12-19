@@ -1,0 +1,73 @@
+name: Feature Request
+description: Propose a new feature or enhancement for keylease-gateway
+title: "feat: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security warning:** Do **not** paste Stellar secret keys (`S...`), private credentials, or full `kls1.*` session bearer tokens into this issue.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which package or area does this feature target?
+      options:
+        - "@keylease/cli (area/cli)"
+        - "@keylease/proxy (area/proxy)"
+        - "contracts/keylease-core (area/contract)"
+        - "CI / Tooling (area/ci)"
+        - "Documentation (area/docs)"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: CLI / Proxy Version
+      description: Current version you are using (if applicable).
+      placeholder: "e.g. 0.1.0"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: network
+    attributes:
+      label: Target Network
+      description: Which Stellar network(s) does this request apply to?
+      options:
+        - All networks
+        - testnet
+        - mainnet
+        - local
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem & Motivation
+      description: What problem does this solve or what workflow does it improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / Command or Config
+      description: Describe the desired CLI flag, proxy config option, or contract behavior (without secrets).
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance Criteria
+      description: Optional checklist of conditions that define done.
+      placeholder: |
+        - [ ] Criterion 1
+        - [ ] Criterion 2
+    validations:
+      required: false

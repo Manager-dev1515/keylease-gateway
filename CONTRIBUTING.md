@@ -196,7 +196,7 @@ payment.
 contracts/keylease-core/src
   lib.rs                   Soroban contract: init, services, leases, escrow,
                            use_call, settle, revoke, views
-  test.rs                  contract tests (SAC mock, auth, settlement maths)
+  test.rs                  contract tests (SAC mock, auth, settlement maths, ABI version)
 packages/cli/src
   index.ts                 argv parsing + dispatch (pure, unit tested)
   token.ts                 ed25519 session bearer token codec
@@ -352,6 +352,17 @@ CI tests the full TypeScript test suite across all supported LTS and current Nod
 - **Node 24** (Current)
 
 All pull requests must pass across the full matrix. Caching for `pnpm` dependencies is segregated per Node version.
+
+## Dependency refresh pull requests
+
+The **Dependency refresh** workflow (`.github/workflows/dependency-refresh.yml`) runs `pnpm update -r` on the first day of each month. It only updates packages inside the semver ranges already declared in `package.json` files. If `pnpm-lock.yaml` changes, it opens or updates a pull request titled `chore(deps): refresh pnpm dependencies`, with a table of the changed packages. If nothing changes, no pull request is created. Maintainers can also run it from the Actions tab with **Run workflow**.
+
+To close or defer the pull request:
+
+- **Close it** without merging if the update is not wanted now. The next monthly run starts a fresh pull request from the latest `main` when the lockfile changes again.
+- **Defer it** by leaving it open; nothing merges until a maintainer approves it. The next scheduled run updates the same branch and pull request instead of opening a duplicate.
+- **Defer a closed update** by running the workflow manually from the Actions tab when you want a fresh pull request.
+- **Skip one package** by closing the pull request. Keep the version range in `package.json` pinned if the package must stay on its current version.
 
 ## Code review routing (CODEOWNERS)
 

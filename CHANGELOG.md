@@ -17,6 +17,20 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- `docs/contract-errors.md`: every contract error code 1–16 with its exact
+  variant name, typical cause, fix and CLI message, and which errors the CLI
+  checks locally. Linked from the README contract error section, the
+  troubleshooting guide and `keylease help`.
+- Release workflow: keyless cosign signature for a `SHA256SUMS` file covering
+  the package tarballs, contract wasm and SBOMs (`SHA256SUMS.sig`,
+  `SHA256SUMS.pem`), verified in the run before release. The proxy image
+  signature is verified the same way. Release notes include the verification
+  commands.
+- Release workflow: manual runs (`workflow_dispatch`) with a `dry_run` input,
+  on by default, that build, test, package and scan without attesting, signing,
+  pushing or releasing, and print the computed release notes.
+- CI builds `@keylease/cli` and `@keylease/proxy` in separate steps, so a build
+  failure names its package.
 - `docs/troubleshooting.md`: exact CLI codes, token codes, contract traps and
   proxy 401/403 denials with the command or configuration change that fixes
   them.
@@ -40,10 +54,24 @@ packages and workspace remain at `0.1.0`.
   this change.
 - `docs/troubleshooting.md` now lists `extend_lease` among the raising entry
   points for contract codes 2, 3, 5, 6, 7, 9, 10, 11 and 13.
+- `keylease help` links the contract error code reference instead of a README
+  anchor that no longer exists.
 
 ### Fixed
 
-- No fixes in this section yet.
+- `keylease-core` compiles again: `main` referenced constants, error variants,
+  the admin events and the service list helpers that were never defined. The
+  missing error variants are appended as `InvalidService = 17`,
+  `SameAdminAndGateway = 18` and `Paused = 19`, and `create_lease` now returns
+  `Paused` while the contract is paused.
+- `set_gateway` rejects the admin's address with `SameAdminAndGateway`, the
+  same separation of roles `init` enforces (#280).
+- `register_service` rejects a `price_per_call` above `MAX_PRICE_PER_CALL`
+  (10^12 token units) with `InvalidPrice`, so an extra zero fails loudly and
+  lease totals stay far inside `i128` (#275).
+- `create_lease` rejects durations under `MIN_LEASE_DURATION` (60 seconds)
+  with `InvalidDuration`, so a lease cannot expire before its first proxied
+  request; `keylease acquire --duration` checks the same minimum (#276).
 
 ### Security
 

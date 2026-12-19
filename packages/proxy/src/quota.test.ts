@@ -200,3 +200,68 @@ describe('OnChainQuota', () => {
     expect(committer.calls).toEqual([['11', 1]]);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #215: quota stats() snapshot
+// ─────────────────────────────────────────────────────────────────────────────
+describe('OnChainQuota stats() (#215)', () => {
+  it('returns zero counters on a fresh instance', () => {
+    const quota = new OnChainQuota({ committer: fakeCommitter(), flushIntervalMs: 0 });
+    const s = quota.stats();
+    expect(s.flushSuccesses).toBe(0);
+    expect(s.flushFailures).toBe(0);
+    expect(s.pendingCalls).toBe(0);
+    expect(s.pendingLeases).toBe(0);
+    void quota.close();
+  });
+
+  it('reflects pending calls and leases before a flush', async () => {
+    const quota = new OnChainQuota({ committer: fakeCommitter(), flushIntervalMs: 0 });
+    quota.record('lease-a');
+    quota.record('lease-a');
+    quota.record('lease-b');
+    const s = quota.stats();
+    expect(s.pendingCalls).toBe(3);
+    expect(s.pendingLeases).toBe(2);
+    expect(s.flushSuccesses).toBe(0);
+    await quota.close();
+  });
+
+  it('increments flushSuccesses after a successful commit', async () => {
+    const committer = fakeCommitter();
+    const quota = new OnChainQuota({ committer, flushIntervalMs: 0 });
+    quota.record('lease-1');
+    quota.record('lease-2');
+    await quota.flush();
+    const s = quota.stats();
+    // Two distinct leases → two useCalls calls → two successes
+    expect(s.flushSuccesses).toBe(2);
+    expect(s.flushFailures).toBe(0);
+    expect(s.pendingCalls).toBe(0);
+    expect(s.pendingLeases).toBe(0);
+    await quota.close();
+  });
+
+  it('increments flushFailures when a commit throws', async () => {
+    const failing: CallCommitter = { useCalls: vi.fn(async () => { throw new Error('rpc down'); }) };
+    const quota = new OnChainQuota({ committer: failing, flushIntervalMs: 0, onError: () => {} });
+    quota.record('lease-1');
+    await quota.flush();
+    const s = quota.stats();
+    expect(s.flushFailures).toBe(1);
+    expect(s.flushSuccesses).toBe(0);
+    // Count is requeued
+    expect(s.pendingCalls).toBe(1);
+    await quota.close();
+  });
+
+  it('reading stats() never triggers a flush', async () => {
+    const committer = fakeCommitter();
+    const quota = new OnChainQuota({ committer, batchSize: 100, flushIntervalMs: 0 });
+    quota.record('lease-1');
+    quota.stats();
+    quota.stats();
+    expect(committer.calls).toHaveLength(0);
+    await quota.close();
+  });
+});

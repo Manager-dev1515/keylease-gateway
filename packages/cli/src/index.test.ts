@@ -293,6 +293,14 @@ describe('parseArgv', () => {
     expect(args.secret).toBeUndefined();
   });
 
+  it('rejects a --duration below the contract minimum of 60 seconds', () => {
+    const base = ['acquire', '--service', 'x', '--calls', '5', '--secret', SECRET];
+    const error = expectCliError(() => parseArgv([...base, '--duration', '59']), 'invalid_option');
+    expect(error.message).toContain('at least 60 seconds');
+    const atMinimum = parseArgv([...base, '--duration', '60']);
+    expect((atMinimum as { args: AcquireArgs }).args.duration).toBe(60);
+  });
+
   it('validates numeric flags', () => {
     expectCliError(
       () =>
@@ -561,7 +569,7 @@ describe('parseArgv', () => {
       },
     });
     expectCliError(
-      () => parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET, '--fee', '0']),
+      () => parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET, '--fee', '0']),
       'invalid_option',
     );
     expectCliError(
@@ -641,6 +649,12 @@ describe('renderHelp', () => {
     ]) {
       expect(help).toContain(needle);
     }
+  });
+
+  it('links the contract error code reference', () => {
+    expect(renderHelp()).toContain(
+      'https://github.com/KeyLease-Security/keylease-gateway/blob/main/docs/contract-errors.md',
+    );
   });
 });
 
@@ -725,7 +739,7 @@ describe('run', () => {
   it('preserves exit code 1 for command failures', async () => {
     const { io, err } = captureIo();
     const code = await run(
-      ['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET, '--json'],
+      ['acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET, '--json'],
       io,
       {
         acquire: {
@@ -804,7 +818,7 @@ describe('run', () => {
   it('returns exit code 1 when a command fails', async () => {
     const { io, err } = captureIo();
     const code = await run(
-      ['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET],
+      ['acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET],
       io,
       {
         acquire: {
@@ -903,7 +917,7 @@ describe('run', () => {
     const failing = captureIo();
     expect(
       await run(
-        ['--quiet', 'acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET],
+        ['--quiet', 'acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET],
         failing.io,
         {
           acquire: {

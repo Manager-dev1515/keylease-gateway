@@ -196,7 +196,13 @@ async function checkTokenOnChain(
   return Object.values(checks).every((check) => check.passed) ? 0 : 1;
 }
 
-function renderState(state: LeaseState, io: CliIo, json: boolean): void {
+function renderState(
+  state: LeaseState,
+  io: CliIo,
+  json: boolean,
+  networkName?: string,
+  contractId?: string,
+): void {
   const pricePerCall = state.pricePaid / state.callsLimit;
   if (json) {
     io.out(JSON.stringify({ ...state, pricePerCall }, null, 2));

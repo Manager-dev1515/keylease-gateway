@@ -26,6 +26,18 @@ export interface QuotaSink {
   pendingFor(leaseId: string): number;
 }
 
+/** A point-in-time snapshot of quota flush activity counters. */
+export interface QuotaStats {
+  /** Number of successful `useCalls` commits since startup. */
+  flushSuccesses: number;
+  /** Number of failed `useCalls` commits since startup. */
+  flushFailures: number;
+  /** Total calls across all leases pending in the current batch. */
+  pendingCalls: number;
+  /** Number of records in the current unsent batch. */
+  pendingLeases: number;
+}
+
 export interface OnChainQuotaOptions {
   committer: CallCommitter;
   /** Commit once this many calls are pending. Defaults to 50. */
@@ -66,6 +78,8 @@ export class OnChainQuota implements QuotaSink {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryAttempts = 0;
   private queue: Promise<void> = Promise.resolve();
+  private flushSuccesses = 0;
+  private flushFailures = 0;
 
   constructor(options: OnChainQuotaOptions) {
     this.committer = options.committer;
@@ -116,6 +130,21 @@ export class OnChainQuota implements QuotaSink {
     return this.pending.get(leaseId) ?? 0;
   }
 
+  /**
+   * Returns a point-in-time snapshot of flush activity counters.
+   * Reading this snapshot never triggers a flush.
+   */
+  stats(): QuotaStats {
+    let pendingCalls = 0;
+    for (const count of this.pending.values()) pendingCalls += count;
+    return {
+      flushSuccesses: this.flushSuccesses,
+      flushFailures: this.flushFailures,
+      pendingCalls,
+      pendingLeases: this.pending.size,
+    };
+  }
+
   /** Serialises flushes so two commits never overlap. */
   flush(): Promise<void> {
     const snapshot = [...this.pending.entries()];
@@ -147,8 +176,10 @@ export class OnChainQuota implements QuotaSink {
     for (const [leaseId, count] of snapshot) {
       try {
         await this.committer.useCalls(leaseId, count);
+        this.flushSuccesses += 1;
       } catch (error) {
         failed = true;
+        this.flushFailures += 1;
         this.pending.set(leaseId, (this.pending.get(leaseId) ?? 0) + count);
         this.onError(error, leaseId, count);
       }

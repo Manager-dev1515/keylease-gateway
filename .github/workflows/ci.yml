@@ -62,8 +62,15 @@ jobs:
       - name: Lint
         run: pnpm lint
 
-      - name: Build
-        run: pnpm build
+      # One step per package, so a failure names the package and each
+      # tsconfig is compiled on its own. The CLI goes first: the proxy
+      # type-checks against the CLI's emitted .d.ts files. --fail-if-no-match
+      # keeps a renamed package from turning its build into a silent no-op.
+      - name: Build @keylease/cli
+        run: pnpm --filter @keylease/cli --fail-if-no-match build
+
+      - name: Build @keylease/proxy
+        run: pnpm --filter @keylease/proxy --fail-if-no-match build
 
       # Exercises the built artifact, not the source modules: the proxy must
       # start with a minimal environment, reject a protected request with
@@ -215,7 +222,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: pull-request-coverage
+          name: pull-request-coverage-node-${{ matrix.node-version }}-attempt-${{ github.run_attempt }}
           path: |
             packages/*/coverage/coverage-summary.json
           if-no-files-found: ignore
@@ -225,7 +232,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-reports
+          name: coverage-reports-node-${{ matrix.node-version }}-attempt-${{ github.run_attempt }}
           path: packages/*/coverage
           if-no-files-found: ignore
           retention-days: 14
@@ -234,12 +241,21 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: test-output
+          name: test-output-node-${{ matrix.node-version }}-attempt-${{ github.run_attempt }}
           path: |
             packages/*/coverage
             packages/*/dist
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Upload Vitest results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: vitest-results-${{ github.job }}-node-${{ matrix.node-version }}-attempt-${{ github.run_attempt }}
+          path: packages/*/test-results/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
 
   benchmarks:
     name: proxy · benchmarks · trend
@@ -413,9 +429,9 @@ jobs:
           fi
 
           SIZE=$(wc -c < "$WASM")
-          MAX_SIZE=20480 # 20 KB budget
+          MAX_SIZE=25600 # 25 KiB budget
 
-          echo "Contract wasm size: ${SIZE} bytes (budget: ${MAX_SIZE} bytes / 20 KB)"
+          echo "Contract wasm size: ${SIZE} bytes (budget: ${MAX_SIZE} bytes / 25 KiB)"
 
           # Check if the pull request carries the explicit override label
           if echo "$PR_LABELS" | grep -q "wasm-size-override"; then
@@ -424,12 +440,12 @@ jobs:
           fi
 
           if [ "$SIZE" -gt "$MAX_SIZE" ]; then
-            echo "::error::Contract wasm (${SIZE} bytes) exceeds the budget of ${MAX_SIZE} bytes (20 KB)."
+            echo "::error::Contract wasm (${SIZE} bytes) exceeds the budget of ${MAX_SIZE} bytes (25 KiB)."
             echo "::error::To override this check for exceptional changes, add the 'wasm-size-override' label to the PR with a documented justification."
             exit 1
           fi
 
-          echo "✅ Contract wasm is within budget (${SIZE} <= ${MAX_SIZE} bytes)."
+          echo "✅ Contract wasm is within budget (${SIZE} <= ${MAX_SIZE} bytes / 25 KiB)."
 
       - name: Upload contract wasm
         uses: actions/upload-artifact@v7

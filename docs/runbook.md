@@ -804,6 +804,32 @@ an aborted connection). Nothing is refunded.
 
 ---
 
+## 6. Watching contract upgrades
+
+`upgrade(new_wasm_hash)` swaps the contract's code in place and publishes one
+`contract_updated` event in the same invocation:
+
+| Part | Value |
+| --- | --- |
+| Topics | `(contract_updated, admin)`: the event name and the admin that signed |
+| Data | map `{ new_wasm_hash: BytesN<32>, previous_version: String }` |
+
+`previous_version` is the contract version (`version()`, the crate version)
+of the code that ran the upgrade, so an indexer knows which version it was
+reading before the swap. The new code's version is whatever `version()`
+returns after the event. Before KeyLease 0.3.0 was finished the data was the
+bare `new_wasm_hash`; an indexer written against that shape must read the map.
+
+After an upgrade:
+
+1. Read the event and check that `new_wasm_hash` is the hash you uploaded and
+   `previous_version` is the version you expected to replace.
+2. Run `version` (1.2) and confirm the proxy still starts against the new code.
+3. Treat a `contract_updated` event nobody announced as a compromised admin
+   key (see [SECURITY.md](../SECURITY.md#contract-upgrades)).
+
+---
+
 ## Appendix: configuration reference
 
 | Variable | Required | Default | Operational note |

@@ -28,8 +28,11 @@ export interface LeaseStateProvider {
 
 export type FailureReason =
   | 'missing_token'
+  | 'invalid_authorization'
   | 'invalid_token'
   | 'token_expired'
+  | 'token_lifetime_exceeded'
+  | 'token_lease_mismatch'
   | 'lease_not_found'
   | 'verification_unavailable'
   | 'lease_inactive'
@@ -91,14 +94,14 @@ export interface VerifierStats {
   counters: number;
 }
 
-const BEARER_PATTERN = /^Bearer[ \t]+(.+)$/i;
+const BEARER_PATTERN = /^Bearer[ \t]+([^,\s]+)$/i;
+export const MAX_TOKEN_LIFETIME_SECONDS = 365 * 24 * 60 * 60;
 
 /** Extracts the raw token from an `Authorization` header value. */
 export function extractBearerToken(header: string | undefined | null): string | null {
   if (typeof header !== 'string') return null;
   const match = BEARER_PATTERN.exec(header.trim());
-  const token = match?.[1]?.trim();
-  return token && token.length > 0 ? token : null;
+  return match?.[1] ?? null;
 }
 
 function nowSeconds(clock: () => number): number {
@@ -162,14 +165,14 @@ export class LeaseVerifier {
   async verifyAuthorization(header: string | undefined | null): Promise<VerificationResult> {
     const token = extractBearerToken(header);
     if (token === null) {
-      const hasHeader = typeof header === 'string' && header.trim().length > 0;
+      const missing = header === undefined || header === null;
       return {
         ok: false,
         status: 401,
-        reason: hasHeader ? 'invalid_token' : 'missing_token',
-        message: hasHeader
-          ? 'authorization header must use the Bearer scheme'
-          : 'missing Authorization: Bearer <lease_token> header',
+        reason: missing ? 'missing_token' : 'invalid_authorization',
+        message: missing
+          ? 'missing Authorization: Bearer <lease_token> header'
+          : 'authorization header must contain exactly one Bearer token',
       };
     }
     return this.verify(token);
@@ -191,6 +194,15 @@ export class LeaseVerifier {
         };
       }
       throw error;
+    }
+
+    if (payload.exp - payload.iat > MAX_TOKEN_LIFETIME_SECONDS) {
+      return {
+        ok: false,
+        status: 401,
+        reason: 'token_lifetime_exceeded',
+        message: `token lifetime exceeds the maximum of ${MAX_TOKEN_LIFETIME_SECONDS} seconds`,
+      };
     }
 
     let lease: LeaseState;
@@ -244,6 +256,15 @@ export class LeaseVerifier {
         status: 403,
         reason: 'lease_expired',
         message: 'lease has expired',
+      };
+    }
+
+    if (payload.exp !== lease.expiresAt) {
+      return {
+        ok: false,
+        status: 403,
+        reason: 'token_lease_mismatch',
+        message: 'token expiry does not match the lease expiry',
       };
     }
 

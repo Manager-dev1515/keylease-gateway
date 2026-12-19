@@ -55,6 +55,9 @@ export const CLI_VERSION = '0.1.0';
 /** Maximum lease duration in seconds (365 days). */
 export const MAX_DURATION_SECONDS = 365 * 24 * 60 * 60;
 
+/** Minimum lease duration in seconds; matches keylease-core's `MIN_LEASE_DURATION`. */
+export const MIN_DURATION_SECONDS = 60;
+
 export interface CliIo {
   out(line?: string): void;
   err(line?: string): void;
@@ -202,6 +205,12 @@ function parsePositiveInt(raw: string, name: keyof ParsedOptions): number {
 
 function requireDuration(values: ParsedOptions): number {
   const duration = requirePositiveInt(values, 'duration');
+  if (duration < MIN_DURATION_SECONDS) {
+    throw new CliError(
+      `--duration must be at least ${MIN_DURATION_SECONDS} seconds, got ${duration}`,
+      'invalid_option',
+    );
+  }
   if (duration > MAX_DURATION_SECONDS) {
     throw new CliError(
       `--duration must not exceed ${MAX_DURATION_SECONDS} seconds (365 days), got ${duration}`,
@@ -209,6 +218,8 @@ function requireDuration(values: ParsedOptions): number {
     );
   }
   return duration;
+}
+
 function validateRpcUrl(url: string): void {
   // Validate RPC URL at parse time to catch typos early
   let parsed: URL;
@@ -495,7 +506,7 @@ Commands:
 Options:
   --service <id>       Service identifier the lease is scoped to (default: .keyleaserc.json)
   --calls <count>      Number of API calls the lease authorises
-  --duration <secs>    Lease lifetime in seconds (max: ${MAX_DURATION_SECONDS} / 365 days)
+  --duration <secs>    Lease lifetime in seconds (min: ${MIN_DURATION_SECONDS}, max: ${MAX_DURATION_SECONDS} / 365 days)
   --secret <key>       Stellar secret seed (S...) of the consumer account
   --lease <id>         On-chain lease id (repeatable or comma-separated for settle/revoke)
   --fee <stroops>      Transaction inclusion fee in stroops (positive integer)
@@ -514,9 +525,9 @@ Options:
   -h, --help           Show this help
 
 Error reference:
-  Contract errors are documented at:
-  https://github.com/KeyLease-Security/keylease-gateway#contract-reference
-  See the "Contract failures" section for error codes and meanings.
+  Contract error codes (Error(n)), their causes and fixes:
+  https://github.com/KeyLease-Security/keylease-gateway/blob/main/docs/contract-errors.md
+
 Configuration:
   .keyleaserc.json in the working directory may set network, rpc, contract and
   defaultService. Precedence: flag > KEYLEASE_* environment > file > default.
@@ -647,7 +658,11 @@ export async function run(
 
 const entryPoint = process.argv[1];
 if (entryPoint !== undefined && import.meta.url === pathToFileURL(entryPoint).href) {
+  process.once('SIGINT', () => {
+    process.exit(130);
+  });
   void run(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });
+}
 }

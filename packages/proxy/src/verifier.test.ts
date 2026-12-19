@@ -2,7 +2,12 @@ import { Keypair } from '@stellar/stellar-sdk';
 import { mintSessionToken } from '@keylease/cli/token';
 import type { LeaseState } from '@keylease/cli/soroban';
 import { describe, expect, it, vi } from 'vitest';
-import { LeaseVerifier, extractBearerToken, type LeaseStateProvider } from './verifier.js';
+import {
+  LeaseVerifier,
+  MAX_TOKEN_LIFETIME_SECONDS,
+  extractBearerToken,
+  type LeaseStateProvider,
+} from './verifier.js';
 import { TtlCache } from './cache.js';
 import { OnChainQuota } from './quota.js';
 
@@ -77,7 +82,20 @@ describe('extractBearerToken', () => {
     expect(extractBearerToken(undefined)).toBeNull();
     expect(extractBearerToken('')).toBeNull();
     expect(extractBearerToken('Basic dXNlcjpwYXNz')).toBeNull();
+    expect(extractBearerToken('Bearer')).toBeNull();
     expect(extractBearerToken('Bearer   ')).toBeNull();
+    expect(extractBearerToken('Bearer first second')).toBeNull();
+    expect(extractBearerToken('Bearer first, Bearer second')).toBeNull();
+  });
+
+  it('does not throw for arbitrary authorization values', () => {
+    const characters = 'BearerBasic \t,:;\r\n0123456789';
+    for (let sample = 0; sample < 128; sample += 1) {
+      const value = Array.from({ length: sample }, (_, index) =>
+        characters.charAt((sample * 31 + index * 17) % characters.length),
+      ).join('');
+      expect(() => extractBearerToken(value)).not.toThrow();
+    }
   });
 });
 
@@ -106,7 +124,7 @@ describe('LeaseVerifier token verification', () => {
   it('rejects a non-bearer Authorization header', async () => {
     const { verifier } = makeVerifier();
     const result = await verifier.verifyAuthorization('Basic dXNlcjpwYXNz');
-    expect(result).toMatchObject({ ok: false, status: 401, reason: 'invalid_token' });
+    expect(result).toMatchObject({ ok: false, status: 401, reason: 'invalid_authorization' });
   });
 
   it('rejects a token that fails signature verification', async () => {
@@ -116,6 +134,42 @@ describe('LeaseVerifier token verification', () => {
 
     expect(result).toMatchObject({ ok: false, status: 401, reason: 'invalid_token' });
     expect(provider.getLeaseState).not.toHaveBeenCalled();
+  });
+
+  it('rejects tokens whose lifetime exceeds one year', async () => {
+    const { verifier, provider } = makeVerifier();
+    const oversized = tokenFor('lease-1', consumer, START, START + MAX_TOKEN_LIFETIME_SECONDS + 1);
+    const result = await verifier.verifyAuthorization(`Bearer ${oversized}`);
+
+    expect(result).toMatchObject({
+      ok: false,
+      status: 401,
+      reason: 'token_lifetime_exceeded',
+    });
+    expect(provider.getLeaseState).not.toHaveBeenCalled();
+  });
+
+  it('rejects a token expiring after the resolved lease', async () => {
+    const { verifier } = makeVerifier();
+    const token = tokenFor('lease-1', consumer, START, START + 3_601);
+    const result = await verifier.verifyAuthorization(`Bearer ${token}`);
+
+    expect(result).toMatchObject({
+      ok: false,
+      status: 403,
+      reason: 'token_lease_mismatch',
+    });
+  });
+
+  it('reports malformed authorization values separately from missing headers', async () => {
+    const { verifier } = makeVerifier();
+    const result = await verifier.verifyAuthorization('');
+
+    expect(result).toMatchObject({
+      ok: false,
+      status: 401,
+      reason: 'invalid_authorization',
+    });
   });
 
   it('rejects a token minted by an account that does not own the lease', async () => {
@@ -189,19 +243,19 @@ describe('LeaseVerifier on-chain state checks', () => {
 });
 
 describe('LeaseVerifier cache TTL near expiry', () => {
-  it('re-fetches a lease expiring in 2s after 2s, not after the full TTL', async () => {
+  it('rejects a token when its matched lease expiry is reached', async () => {
     const { verifier, provider, nowMs } = makeVerifier({
       lease: leaseState({ expiresAt: START + 2 }),
     });
-    const header = `Bearer ${tokenFor('lease-1')}`;
+    const header = `Bearer ${tokenFor('lease-1', consumer, START, START + 2)}`;
     expect((await verifier.verifyAuthorization(header)).ok).toBe(true);
     nowMs.value += 1_000;
     expect((await verifier.verifyAuthorization(header)).ok).toBe(true);
     expect(provider.getLeaseState).toHaveBeenCalledTimes(1);
     nowMs.value += 1_000;
     const result = await verifier.verifyAuthorization(header);
-    expect(provider.getLeaseState).toHaveBeenCalledTimes(2);
-    expect(result).toMatchObject({ ok: false, reason: 'lease_expired' });
+    expect(provider.getLeaseState).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ ok: false, reason: 'token_expired' });
   });
 
   it('keeps the full TTL for long-lived leases', async () => {

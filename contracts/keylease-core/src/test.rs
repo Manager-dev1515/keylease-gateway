@@ -2,12 +2,12 @@ extern crate std;
 
 use crate::{
     calculate_payout, Error, KeyleaseCore, KeyleaseCoreClient, Lease, CONTRACT_VERSION,
-    MAX_LEASE_DURATION, MAX_SERVICE_LEN, MIN_SERVICE_LEN,
+    MAX_LEASE_DURATION, MAX_PRICE_PER_CALL, MAX_SERVICE_LEN, MIN_LEASE_DURATION, MIN_SERVICE_LEN,
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, String, Vec as SVec,
+    Address, Env, String,
 };
 
 struct Harness {
@@ -64,6 +64,36 @@ fn balance(h: &Harness, who: &Address) -> i128 {
     TokenClient::new(&h.env, &h.token).balance(who)
 }
 
+fn next_test_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn assert_service_id_matches_rule(h: &Harness, candidate: &str) {
+    let bytes = candidate.as_bytes();
+    let expected = (MIN_SERVICE_LEN as usize..=MAX_SERVICE_LEN as usize).contains(&bytes.len())
+        && bytes.iter().all(|&byte| {
+            matches!(
+                byte,
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.'
+            )
+        });
+    let service = String::from_str(&h.env, candidate);
+
+    assert_eq!(
+        validate_service_id(&service).is_ok(),
+        expected,
+        "unexpected validation result for bytes {bytes:?}"
+    );
+
+    if expected {
+        h.client.register_service(&h.provider, &service, &100);
+        assert_eq!(h.client.get_service(&service).service, service);
+    }
+}
+
 #[test]
 fn payout_checked_arithmetic_near_i128_max_and_zero_usage() {
     let (payable, refund) = calculate_payout(i128::MAX, 1, 3).unwrap();
@@ -95,24 +125,22 @@ fn init_is_one_time_and_exposes_config() {
 }
 
 #[test]
-fn version_matches_the_crate_version() {
-    let h = setup();
+fn version_matches_crate_version_and_is_semver_before_init() {
     assert_eq!(CONTRACT_VERSION, env!("CARGO_PKG_VERSION"));
-    assert_eq!(
-        h.client.version(),
-        String::from_str(&h.env, CONTRACT_VERSION)
-    );
-}
 
-#[test]
-fn version_is_readable_before_init() {
     let env = Env::default();
     let contract_id = env.register(KeyleaseCore, ());
     let client = KeyleaseCoreClient::new(&env, &contract_id);
     assert_eq!(
         client.version(),
-        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+        String::from_str(&env, CONTRACT_VERSION)
     );
+
+    let version_parts: std::vec::Vec<_> = CONTRACT_VERSION.split('.').collect();
+    assert_eq!(version_parts.len(), 3);
+    assert!(version_parts.iter().all(|part| {
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    }));
 }
 
 #[test]
@@ -172,8 +200,15 @@ fn register_service_validates_service_id_length_and_charset() {
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::InvalidService);
 
-    // Whitespace
-    for invalid in &["hello world", " leading", "trailing ", " \t "] {
+    // Whitespace: spaces-only, leading, trailing, and internal whitespace are
+    // all rejected instead of being trimmed.
+    for invalid in &[
+        "   ",
+        " hello",
+        "trailing ",
+        "hello world",
+        " \t ",
+    ] {
         let s = String::from_str(&h.env, invalid);
         let err = h
             .client
@@ -181,6 +216,14 @@ fn register_service_validates_service_id_length_and_charset() {
             .unwrap_err();
         assert_eq!(err.unwrap(), Error::InvalidService);
     }
+
+    // Valid id with an internal dash is stored exactly as given.
+    let dashed = String::from_str(&h.env, "weather-api");
+    let stored = h
+        .client
+        .register_service(&h.provider, &dashed, &100);
+    assert_eq!(stored.service, dashed);
+    assert_eq!(h.client.get_service(&dashed).service, dashed);
 
     // Control characters
     for invalid in &["api\nservice", "api\x00null", "api\r\n", "api\tname"] {
@@ -205,7 +248,10 @@ fn register_service_validates_service_id_length_and_charset() {
     // Valid: 1 char
     let single = String::from_str(&h.env, "a");
     assert_eq!(single.len(), MIN_SERVICE_LEN);
-    assert!(h.client.try_register_service(&h.provider, &single, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &single, &100)
+        .is_ok());
 
     // Valid: exactly 64 chars
     let max_len = String::from_str(
@@ -213,11 +259,56 @@ fn register_service_validates_service_id_length_and_charset() {
         "abcdefghijklmnopqrstuvwxyz0123456789.ABCDEF-GHIJKLMNOP_QRSTUVWXY",
     );
     assert_eq!(max_len.len(), MAX_SERVICE_LEN);
-    assert!(h.client.try_register_service(&h.provider, &max_len, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &max_len, &100)
+        .is_ok());
 
     // Valid: combination of allowed symbols
     let symbols = String::from_str(&h.env, "my_service-v1.0");
-    assert!(h.client.try_register_service(&h.provider, &symbols, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &symbols, &100)
+        .is_ok());
+}
+
+#[test]
+fn service_id_validation_matches_rule_for_deterministic_inputs() {
+    let h = setup();
+    let mut state = 0x6a09_e667_f3bc_c909;
+
+    for _ in 0..64 {
+        let len = (next_test_random(&mut state) % (MAX_SERVICE_LEN as u64 + 17)) as usize;
+        let bytes: std::vec::Vec<u8> = (0..len)
+            .map(|_| (next_test_random(&mut state) as u8) & 0x7f)
+            .collect();
+        let candidate = core::str::from_utf8(&bytes).unwrap();
+        assert_service_id_matches_rule(&h, candidate);
+    }
+
+    let allowed = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
+    for _ in 0..16 {
+        let len = 1 + (next_test_random(&mut state) % MAX_SERVICE_LEN as u64) as usize;
+        let candidate: std::string::String = (0..len)
+            .map(|_| allowed[(next_test_random(&mut state) as usize) % allowed.len()] as char)
+            .collect();
+        assert_service_id_matches_rule(&h, &candidate);
+    }
+
+    for len in [
+        0,
+        MIN_SERVICE_LEN as usize,
+        MAX_SERVICE_LEN as usize - 1,
+        MAX_SERVICE_LEN as usize,
+        MAX_SERVICE_LEN as usize + 1,
+    ] {
+        let candidate = "a".repeat(len);
+        assert_service_id_matches_rule(&h, &candidate);
+    }
+
+    for candidate in ["é", "雪", "🙂", "api\nservice", "api\0service", "\u{7f}"] {
+        assert_service_id_matches_rule(&h, candidate);
+    }
 }
 
 #[test]
@@ -234,21 +325,39 @@ fn quote_prices_a_batch_of_calls() {
 }
 
 #[test]
-fn quote_rejects_overflowing_totals() {
+fn register_service_caps_the_price_per_call() {
+    let h = setup();
+    let id = service_id(&h.env);
+
+    // Exactly the cap is accepted.
+    let svc = h
+        .client
+        .register_service(&h.provider, &id, &MAX_PRICE_PER_CALL);
+    assert_eq!(svc.price_per_call, MAX_PRICE_PER_CALL);
+
+    // One above the cap, and far above it, are rejected and leave the stored
+    // price untouched.
+    for price in [MAX_PRICE_PER_CALL + 1, i128::MAX] {
+        let err = h
+            .client
+            .try_register_service(&h.provider, &id, &price)
+            .unwrap_err();
+        assert_eq!(err.unwrap(), Error::InvalidPrice);
+    }
+    assert_eq!(h.client.get_service(&id).price_per_call, MAX_PRICE_PER_CALL);
+}
+
+#[test]
+fn quote_at_the_price_cap_fits_in_i128() {
+    // The cap keeps every quote inside i128, so the checked_mul in `quote`
+    // can no longer overflow through a registered price.
     let h = setup();
     h.client
-        .register_service(&h.provider, &service_id(&h.env), &i128::MAX);
-
-    // A single call still fits in i128.
-    assert_eq!(h.client.quote(&service_id(&h.env), &1), i128::MAX);
-    // i128::MAX * 2 overflows: checked_mul must surface InvalidAmount, not trap.
-    let err = h.client.try_quote(&service_id(&h.env), &2).unwrap_err();
-    assert_eq!(err.unwrap(), Error::InvalidAmount);
-    let err = h
-        .client
-        .try_quote(&service_id(&h.env), &u32::MAX)
-        .unwrap_err();
-    assert_eq!(err.unwrap(), Error::InvalidAmount);
+        .register_service(&h.provider, &service_id(&h.env), &MAX_PRICE_PER_CALL);
+    assert_eq!(
+        h.client.quote(&service_id(&h.env), &u32::MAX),
+        MAX_PRICE_PER_CALL * u32::MAX as i128
+    );
 }
 
 #[test]
@@ -341,6 +450,44 @@ fn create_lease_validates_its_arguments() {
 }
 
 #[test]
+fn create_lease_enforces_the_minimum_duration() {
+    let h = setup();
+    register(&h);
+    let consumer_before = balance(&h, &h.consumer);
+
+    // One second short of the minimum fails before any token moves.
+    let err = h
+        .client
+        .try_create_lease(
+            &h.consumer,
+            &service_id(&h.env),
+            &10,
+            &(MIN_LEASE_DURATION - 1),
+        )
+        .unwrap_err();
+    assert_eq!(err.unwrap(), Error::InvalidDuration);
+    assert_eq!(balance(&h, &h.consumer), consumer_before);
+    assert_eq!(h.client.get_config().lease_count, 0);
+
+    // Exactly the minimum and a long lease both succeed.
+    let timestamp = h.env.ledger().timestamp();
+    let short = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &10, &MIN_LEASE_DURATION);
+    assert_eq!(
+        h.client.get_lease(&short).expires_at,
+        timestamp + MIN_LEASE_DURATION
+    );
+    let long = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &10, &(30 * 86_400));
+    assert_eq!(
+        h.client.get_lease(&long).expires_at,
+        timestamp + 30 * 86_400
+    );
+}
+
+#[test]
 fn create_lease_rejects_overflowing_and_excessive_durations() {
     let h = setup();
     register(&h);
@@ -366,7 +513,12 @@ fn create_lease_rejects_overflowing_and_excessive_durations() {
     // Upper bound exceeded (MAX_LEASE_DURATION + 1)
     let err = h
         .client
-        .try_create_lease(&h.consumer, &service_id(&h.env), &10, &(MAX_LEASE_DURATION + 1))
+        .try_create_lease(
+            &h.consumer,
+            &service_id(&h.env),
+            &10,
+            &(MAX_LEASE_DURATION + 1),
+        )
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::InvalidDuration);
 
@@ -616,7 +768,9 @@ fn revoke_refunds_unused_calls_immediately() {
     let before = balance(&h, &h.consumer);
     let lease = h.client.revoke(&id);
     assert_eq!(balance(&h, &h.consumer), before + 9_000);
-    assert_eq!(balance(&h, &h.client.address), 1_000);
+    // revoke pays the provider for the used call through calculate_payout.
+    assert_eq!(balance(&h, &h.provider), 1_000);
+    assert_eq!(balance(&h, &h.client.address), 0);
     assert_eq!(h.client.remaining_calls(&id), 0);
     assert!(lease.settled);
 
@@ -677,6 +831,30 @@ fn gateway_can_be_rotated_by_the_admin() {
     h.client.set_gateway(&next);
     assert_eq!(h.client.get_config().gateway, next);
     assert_eq!(h.client.remaining_calls(&1), 0);
+}
+
+#[test]
+fn set_gateway_rejects_the_admin_address() {
+    use soroban_sdk::testutils::Events as _;
+
+    let h = setup();
+    let err = h.client.try_set_gateway(&h.admin).unwrap_err();
+    assert_eq!(err.unwrap(), Error::SameAdminAndGateway);
+    // The failed call published no `gateway` event and changed nothing.
+    assert!(h.env.events().all().events().is_empty());
+    assert_eq!(h.client.get_config().gateway, h.gateway);
+}
+
+#[test]
+fn init_rejects_the_same_admin_and_gateway() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+    let contract_id = env.register(KeyleaseCore, ());
+    let client = KeyleaseCoreClient::new(&env, &contract_id);
+    let err = client.try_init(&admin, &token, &admin).unwrap_err();
+    assert_eq!(err.unwrap(), Error::SameAdminAndGateway);
 }
 
 /// Negative authorisation coverage.
@@ -862,6 +1040,53 @@ fn reads_extend_the_ttl_of_leases_services_and_config() {
 
     h.client.get_config();
     assert!(config_ttl() >= MIN_TTL);
+}
+
+#[test]
+fn checking_initialization_avoids_config_deserialization_and_preserves_ttl() {
+    use crate::{ensure_initialized, load_config, DataKey, EXTEND_TO, MIN_TTL};
+    use soroban_sdk::testutils::storage::Instance;
+
+    let h = setup();
+    let measure = |read_config: bool| {
+        let mut budget = h.env.budget();
+        budget.reset_unlimited();
+        h.env.as_contract(&h.contract_id, || {
+            if read_config {
+                load_config(&h.env).unwrap();
+            } else {
+                ensure_initialized(&h.env).unwrap();
+            }
+        });
+        h.env.budget().cpu_instruction_cost()
+    };
+
+    let config_read_cost = measure(true);
+    let initialized_check_cost = measure(false);
+    assert!(
+        initialized_check_cost < config_read_cost,
+        "presence check cost {initialized_check_cost} must be below full Config read cost {config_read_cost}"
+    );
+    std::println!(
+        "config init guard CPU instructions: presence={initialized_check_cost}, full read={config_read_cost}"
+    );
+
+    h.env
+        .ledger()
+        .with_mut(|li| li.sequence_number += EXTEND_TO - MIN_TTL + 1);
+    let config_ttl = || {
+        h.env
+            .as_contract(&h.contract_id, || h.env.storage().instance().get_ttl())
+    };
+    assert!(config_ttl() < MIN_TTL);
+    h.env
+        .as_contract(&h.contract_id, || ensure_initialized(&h.env).unwrap());
+    assert!(config_ttl() >= MIN_TTL);
+
+    let config: crate::Config = h.env.as_contract(&h.contract_id, || {
+        h.env.storage().instance().get(&DataKey::Config).unwrap()
+    });
+    assert_eq!(config.admin, h.admin);
 }
 
 #[test]
@@ -1219,8 +1444,16 @@ mod consumer_lease_index {
             SVec::new(&h.env)
         );
         assert_eq!(
+            h.client.get_consumer_leases(&h.consumer, &6, &2),
+            SVec::new(&h.env)
+        );
+        assert_eq!(
             h.client
                 .get_consumer_leases(&h.consumer, &u32::MAX, &u32::MAX),
+            SVec::new(&h.env)
+        );
+        assert_eq!(
+            h.client.get_consumer_leases(&h.consumer, &u32::MAX, &1),
             SVec::new(&h.env)
         );
         // Zero limit is an empty page, not an error.
@@ -1333,6 +1566,114 @@ mod consumer_lease_index {
         assert!(ttl(&entry_key) < MIN_TTL);
 
         h.client.get_consumer_leases(&h.consumer, &0, &10);
+        assert!(ttl(&count_key) >= MIN_TTL);
+        assert!(ttl(&entry_key) >= MIN_TTL);
+    }
+}
+
+/// Provider-specific service index (#274).
+mod provider_service_index {
+    use super::*;
+    use crate::{DataKey, EXTEND_TO, MAX_PROVIDER_SERVICES_PAGE, MIN_TTL};
+    use soroban_sdk::{testutils::storage::Persistent, vec, Vec as SVec};
+
+    fn service(env: &Env, id: &str) -> String {
+        String::from_str(env, id)
+    }
+
+    fn register_service(h: &Harness, provider: &Address, id: &str) {
+        h.client
+            .register_service(provider, &service(&h.env, id), &1_000);
+    }
+
+    #[test]
+    fn provider_pages_are_isolated_and_keep_registration_order() {
+        let h = setup();
+        let other_provider = Address::generate(&h.env);
+        register_service(&h, &h.provider, "weather");
+        register_service(&h, &other_provider, "billing");
+        register_service(&h, &h.provider, "maps");
+        // Repricing an existing service must not append a duplicate entry.
+        h.client
+            .register_service(&h.provider, &service(&h.env, "weather"), &2_000);
+
+        assert_eq!(
+            h.client.list_provider_services(&h.provider, &0, &10),
+            vec![&h.env, service(&h.env, "weather"), service(&h.env, "maps")]
+        );
+        assert_eq!(
+            h.client.list_provider_services(&other_provider, &0, &10),
+            vec![&h.env, service(&h.env, "billing")]
+        );
+    }
+
+    #[test]
+    fn pages_clamp_and_return_empty_for_zero_or_out_of_range_requests() {
+        let h = setup();
+        for index in 0..=MAX_PROVIDER_SERVICES_PAGE {
+            let id = std::format!("service-{index}");
+            register_service(&h, &h.provider, &id);
+        }
+
+        let first = h.client.list_provider_services(&h.provider, &0, &u32::MAX);
+        assert_eq!(first.len(), MAX_PROVIDER_SERVICES_PAGE);
+        assert_eq!(first.get(0), Some(service(&h.env, "service-0")));
+        assert_eq!(
+            first.get(MAX_PROVIDER_SERVICES_PAGE - 1),
+            Some(service(
+                &h.env,
+                &std::format!("service-{}", MAX_PROVIDER_SERVICES_PAGE - 1)
+            ))
+        );
+        assert_eq!(
+            h.client
+                .list_provider_services(&h.provider, &MAX_PROVIDER_SERVICES_PAGE, &10)
+                .len(),
+            1
+        );
+        assert_eq!(
+            h.client.list_provider_services(&h.provider, &0, &0),
+            SVec::new(&h.env)
+        );
+        assert_eq!(
+            h.client
+                .list_provider_services(&h.provider, &(MAX_PROVIDER_SERVICES_PAGE + 1), &10),
+            SVec::new(&h.env)
+        );
+        assert_eq!(
+            h.client
+                .list_provider_services(&h.provider, &u32::MAX, &u32::MAX),
+            SVec::new(&h.env)
+        );
+
+        let nobody = Address::generate(&h.env);
+        assert_eq!(
+            h.client.list_provider_services(&nobody, &0, &10),
+            SVec::new(&h.env)
+        );
+    }
+
+    #[test]
+    fn provider_index_entries_receive_and_extend_ttl() {
+        let h = setup();
+        register_service(&h, &h.provider, "weather");
+        let count_key = DataKey::ProviderServices(h.provider.clone());
+        let entry_key = DataKey::ProviderService(h.provider.clone(), 0);
+        let ttl = |key: &DataKey| {
+            h.env
+                .as_contract(&h.contract_id, || h.env.storage().persistent().get_ttl(key))
+        };
+
+        assert!(ttl(&count_key) >= MIN_TTL);
+        assert!(ttl(&entry_key) >= MIN_TTL);
+
+        h.env
+            .ledger()
+            .with_mut(|li| li.sequence_number += EXTEND_TO - MIN_TTL + 1);
+        assert!(ttl(&count_key) < MIN_TTL);
+        assert!(ttl(&entry_key) < MIN_TTL);
+
+        h.client.list_provider_services(&h.provider, &0, &10);
         assert!(ttl(&count_key) >= MIN_TTL);
         assert!(ttl(&entry_key) >= MIN_TTL);
     }
@@ -1463,10 +1804,22 @@ mod upgrade {
     }
 
     #[test]
-    fn upgrade_emits_contract_updated_with_the_new_hash() {
+    fn upgrade_emits_contract_updated_with_the_new_hash_and_previous_version() {
+        use soroban_sdk::{Map, Val};
+
         let h = setup();
         let new_hash = h.env.upload(KeyleaseCore);
         h.client.upgrade(&new_hash);
+
+        let mut data: Map<Symbol, Val> = Map::new(&h.env);
+        data.set(
+            Symbol::new(&h.env, "new_wasm_hash"),
+            new_hash.clone().into_val(&h.env),
+        );
+        data.set(
+            Symbol::new(&h.env, "previous_version"),
+            String::from_str(&h.env, CONTRACT_VERSION).into_val(&h.env),
+        );
         assert_eq!(
             h.env.events().all(),
             SVec::from_array(
@@ -1480,7 +1833,7 @@ mod upgrade {
                             h.admin.clone().into_val(&h.env),
                         ],
                     ),
-                    new_hash.into_val(&h.env),
+                    data.into_val(&h.env),
                 )],
             ),
         );
@@ -1542,5 +1895,69 @@ mod upgrade {
         let err = client.try_upgrade(&new_hash).unwrap_err();
         assert_eq!(err.unwrap(), Error::NotInitialized);
         assert_eq!(client.version(), String::from_str(&env, CONTRACT_VERSION));
+    }
+
+    #[test]
+    fn get_leases_returns_empty_and_preserves_mixed_id_order() {
+        let h = setup();
+        register(&h);
+        assert_eq!(h.client.get_leases(&SVec::new(&h.env)), SVec::new(&h.env));
+
+        let first = h
+            .client
+            .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+        let second = h
+            .client
+            .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+        let result = h
+            .client
+            .get_leases(&soroban_sdk::vec![&h.env, second, first]);
+        let mut iter = result.iter();
+        assert_eq!(iter.next().unwrap().id, second);
+        assert_eq!(iter.next().unwrap().id, first);
+    }
+
+    #[test]
+    fn get_leases_returns_lease_not_found_for_a_missing_id() {
+        let h = setup();
+        register(&h);
+        let present = h
+            .client
+            .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+        let err = h
+            .client
+            .try_get_leases(&soroban_sdk::vec![&h.env, present, 999_999])
+            .unwrap_err();
+        assert_eq!(err.unwrap(), Error::LeaseNotFound);
+    }
+
+    #[test]
+    fn get_leases_rejects_batches_over_the_documented_limit() {
+        let h = setup();
+        let ids: SVec<u64> = (0..=crate::MAX_GET_LEASES_BATCH)
+            .fold(SVec::new(&h.env), |mut ids, id| {
+                ids.push_back(id as u64);
+                ids
+            });
+        let err = h.client.try_get_leases(&ids).unwrap_err();
+        assert_eq!(err.unwrap(), Error::BatchTooLarge);
+    }
+
+    #[test]
+    fn service_count_is_zero_then_tracks_unique_registrations_atomically() {
+        let h = setup();
+        assert_eq!(h.client.service_count(), 0);
+
+        h.client
+            .register_service(&h.provider, &String::from_str(&h.env, "weather-api"), &1_000);
+        assert_eq!(h.client.service_count(), 1);
+
+        h.client
+            .register_service(&h.provider, &String::from_str(&h.env, "maps-api"), &2_000);
+        assert_eq!(h.client.service_count(), 2);
+
+        h.client
+            .register_service(&h.provider, &String::from_str(&h.env, "weather-api"), &1_500);
+        assert_eq!(h.client.service_count(), 2);
     }
 }

@@ -66,8 +66,9 @@ compromise of all escrowed funds.
 code does not touch. Only a plain wasm hash is accepted: executable references,
 which would let another account control the code later, are rejected by the
 entry point's type. The hash must already be uploaded, otherwise the call traps
-and nothing changes. The `contract_updated` event (admin topic, new wasm hash)
-is only published for an upgrade that took effect.
+and nothing changes. The `contract_updated` event (admin topic; new wasm hash and
+the replaced code's version as data) is only published for an upgrade that
+took effect.
 
 **Storage compatibility.** The new wasm must read the existing layout:
 `DataKey` variants and the stored `Config`, `Service` and `Lease` types may

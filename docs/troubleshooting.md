@@ -119,6 +119,9 @@ keylease-core.<method> failed with Error(Contract, #n): <summary>
 Next step: <next step>
 ```
 
+For every code's CLI message and which errors the CLI checks locally, see the
+[contract error code reference](./contract-errors.md).
+
 The table below is cross-checked against
 [`contracts/keylease-core/src/lib.rs`](../contracts/keylease-core/src/lib.rs).
 "Raised by" lists the entry points that can produce the variant; host-level
@@ -136,11 +139,15 @@ signature failures on `require_auth` are **not** `Error(Contract, #14)`.
 | 8 | `LeaseNotSettleable` | `settle` | Settlement is only allowed after expiry or quota exhaustion; wait or exhaust the calls |
 | 9 | `AlreadySettled` | `revoke`, `settle`, `extend_lease` | Escrow was already paid out; payouts cannot repeat and a settled lease cannot be extended |
 | 10 | `InvalidCalls` | `quote`, `create_lease`, `extend_lease`, `use_call` | Call count must be positive; use `--calls 25` or a positive `count`. For `extend_lease` this also means both `extra_calls` and `extra_duration` were zero, or `calls_limit` would overflow |
-| 11 | `InvalidDuration` | `create_lease`, `extend_lease` | Duration must be positive seconds; use `--duration 3600`. For `extend_lease` this also means `expires_at` would overflow |
-| 12 | `InvalidPrice` | `register_service` | `price_per_call` must be positive; provider must fix the registration |
+| 11 | `InvalidDuration` | `create_lease`, `extend_lease` | Duration must be 60 seconds to one year; use `--duration 3600`. For `extend_lease` this also means `expires_at` would overflow |
+| 12 | `InvalidPrice` | `register_service` | `price_per_call` must be 1 to `MAX_PRICE_PER_CALL` (10^12 token units, 100,000 XLM per call on the native SAC); provider must fix the registration |
 | 13 | `InvalidAmount` | `quote`, `create_lease`, `extend_lease` | `price_per_call × calls` overflowed or produced an invalid amount; reduce the call count. For `extend_lease` this is the `extra_calls × price_per_call` top-up |
 | 14 | `Unauthorized` | `accept_admin` (no pending proposal), `set_service_active` (provider mismatch) | Use the correct account/role; a missing signature is a host auth error, not this code |
 | 15 | `InvalidConsumer` | `create_lease` | Consumer cannot be the contract's own address; pass a real Stellar account as `consumer` |
+| 16 | `BatchTooLarge` | `settle_many` | Pass at most 50 lease ids per call; split the batch |
+| 17 | `InvalidService` | `register_service` | Service ids are 1 to 64 bytes of letters, digits, `.`, `_` and `-`; rename the service |
+| 18 | `SameAdminAndGateway` | `init`, `set_gateway` | The gateway must be a different account from the admin; pass the proxy's gateway key |
+| 19 | `Paused` | `create_lease` | The operator paused new leases; existing leases still work. Wait for `set_paused(false)` |
 
 The CLI's `mapContractError` currently maps codes 1–14; code 15 comes from the
 contract source and will be shown by the CLI as an unknown contract error until

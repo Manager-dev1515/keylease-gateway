@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a bug in @keylease/cli, @keylease/proxy, or contracts/keylease-core
+title: "bug: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security warning:** Do **not** paste Stellar secret keys (`S...`), API keys, passwords, or full `kls1.*` session bearer tokens into this issue. Redact sensitive values before submitting.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of keylease-gateway is affected?
+      options:
+        - "@keylease/cli (area/cli)"
+        - "@keylease/proxy (area/proxy)"
+        - "contracts/keylease-core (area/contract)"
+        - "CI / Tooling (area/ci)"
+        - "Documentation (area/docs)"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: CLI / Proxy Version
+      description: Output of `keylease --version` or the commit/release tag you are running.
+      placeholder: "e.g. 0.1.0 (Node v22.11.0)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: network
+    attributes:
+      label: Stellar Network
+      description: Which network were you targeting when the bug occurred?
+      options:
+        - testnet
+        - mainnet
+        - local
+        - Not applicable
+    validations:
+      required: true
+
+  - type: textarea
+    id: command_or_config
+    attributes:
+      label: Command or Config
+      description: Exact CLI command, environment variable names, or redacted proxy config used.
+      placeholder: |
+        keylease acquire --service weather-api --calls 10 --duration 300
+        # Redact any secrets or full kls1.* tokens
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what happened instead, including redacted error output.
+    validations:
+      required: true

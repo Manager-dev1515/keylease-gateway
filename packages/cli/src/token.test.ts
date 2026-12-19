@@ -379,3 +379,140 @@ describe('acquire populates the service claim', () => {
     expect(JSON.parse(out.join('\n')).session_token).toBe(session.token);
   });
 });
+
+describe('fuzz-style malformed kls1 token parsing', () => {
+  const KNOWN_CODES = new Set([
+    'malformed_token',
+    'unsupported_version',
+    'invalid_consumer',
+    'bad_signature',
+    'consumer_mismatch',
+    'lease_mismatch',
+    'service_mismatch',
+    'token_expired',
+    'token_not_yet_valid',
+  ]);
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function randomString(rng: () => number, alphabet: string, length: number): string {
+    let out = '';
+    for (let i = 0; i < length; i += 1) {
+      out += alphabet[Math.floor(rng() * alphabet.length)];
+    }
+    return out;
+  }
+
+  function assertRejectedWithKnownCode(input: string): void {
+    for (const fn of [
+      () => parseSessionToken(input),
+      () => verifySessionToken(input, { now: NOW }),
+    ]) {
+      let threw = false;
+      try {
+        fn();
+      } catch (error) {
+        threw = true;
+        expect(error).toBeInstanceOf(TokenVerificationError);
+        expect(KNOWN_CODES.has((error as TokenVerificationError).code)).toBe(true);
+      }
+      expect(threw).toBe(true);
+    }
+  }
+
+  it('rejects deterministic seeded malformed tokens with TokenVerificationError well under 1s', () => {
+    const start = performance.now();
+    const rng = mulberry32(0x5eed1234);
+    const b64urlAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const badCharsAlphabet = '+/=@!#$%^&*() \t\r\n\0\u00ff\u2603';
+    const validSig = Buffer.alloc(64, 0xab).toString('base64url');
+    const validToken = mint();
+    const [, validPayloadSeg] = validToken.split('.') as [string, string, string];
+
+    const cases: string[] = [];
+
+    // 1. Wrong prefixes
+    for (const prefix of ['', 'kls0', 'kls2', 'KLS1', 'jwt', 'Bearer kls1', 'kls1 ']) {
+      cases.push(`${prefix}.${validPayloadSeg}.${validSig}`);
+    }
+
+    // 2. Wrong segment counts (0 to 6 dots)
+    for (let i = 0; i < 20; i += 1) {
+      const segs = Array.from({ length: (i % 6) + 1 }, () =>
+        randomString(rng, b64urlAlphabet, 1 + Math.floor(rng() * 24)),
+      );
+      if (segs.length === 3) segs[0] = 'bad';
+      cases.push(segs.join('.'));
+    }
+
+    // 3. Bad base64url characters in payload or signature
+    for (let i = 0; i < 40; i += 1) {
+      const badPayload =
+        randomString(rng, b64urlAlphabet, 8) +
+        randomString(rng, badCharsAlphabet, 1 + Math.floor(rng() * 4)) +
+        randomString(rng, b64urlAlphabet, 8);
+      cases.push(`kls1.${badPayload}.${validSig}`);
+      cases.push(`kls1.${validPayloadSeg}.${badPayload}`);
+    }
+
+    // 4. Truncated payloads and truncated/oversized signatures
+    for (let cut = 0; cut < validPayloadSeg.length; cut += 5) {
+      cases.push(`kls1.${validPayloadSeg.slice(0, cut)}.${validSig}`);
+    }
+    for (const sigLen of [0, 1, 31, 63, 65, 128]) {
+      const badSig = Buffer.alloc(sigLen, 0xcd).toString('base64url');
+      cases.push(`kls1.${validPayloadSeg}.${badSig}`);
+    }
+
+    // 5. Missing, null, or wrong-typed JSON claims
+    const malformedPayloads: unknown[] = [
+      null,
+      'string-payload',
+      12345,
+      [],
+      {},
+      { v: 1 },
+      { v: '1', lease_id: '1', consumer: consumer.publicKey(), iat: NOW, exp: NOW + 60 },
+      { v: 1, lease_id: 123, consumer: consumer.publicKey(), iat: NOW, exp: NOW + 60 },
+      { v: 1, lease_id: '1', consumer: 42, iat: NOW, exp: NOW + 60 },
+      { v: 1, lease_id: '1', consumer: consumer.publicKey(), iat: 'now', exp: NOW + 60 },
+      { v: 1, lease_id: '1', consumer: consumer.publicKey(), iat: NOW, exp: null },
+      { v: 2, lease_id: '1', consumer: consumer.publicKey(), iat: NOW, exp: NOW + 60 },
+      { v: 1, lease_id: '1', consumer: 'GNOTAVALIDSTELLARKEY', iat: NOW, exp: NOW + 60 },
+      { v: 1, lease_id: '1', consumer: consumer.publicKey(), iat: NOW, exp: NOW + 60, service: '' },
+      { v: 1, lease_id: '1', consumer: consumer.publicKey(), iat: NOW, exp: NOW + 60, service: 9 },
+    ];
+    for (const obj of malformedPayloads) {
+      const encoded = Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+      cases.push(`kls1.${encoded}.${validSig}`);
+    }
+
+    // 6. Seeded random byte garbage encoded as base64url
+    for (let i = 0; i < 60; i += 1) {
+      const raw = Buffer.alloc(1 + Math.floor(rng() * 120));
+      for (let j = 0; j < raw.length; j += 1) raw[j] = Math.floor(rng() * 256);
+      cases.push(`kls1.${raw.toString('base64url')}.${validSig}`);
+    }
+
+    // 7. Very long strings to guard against ReDoS or memory blowups
+    cases.push(`kls1.${'A'.repeat(100_000)}.${validSig}`);
+    cases.push(`kls1.${'A'.repeat(100_000)}!.${validSig}`);
+    cases.push(`kls1.${validPayloadSeg}.${'B'.repeat(100_000)}`);
+    cases.push('.'.repeat(50_000));
+
+    for (const malformed of cases) {
+      assertRejectedWithKnownCode(malformed);
+    }
+
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(1000);
+  });
+});

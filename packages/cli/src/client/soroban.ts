@@ -103,6 +103,31 @@ export interface ServiceState {
   leaseCount?: number;
 }
 
+const MIN_SERVICE_ID_LENGTH = 1;
+const MAX_SERVICE_ID_LENGTH = 64;
+const SERVICE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Validates a service id locally with the same rules as the contract:
+ * 1-64 ASCII characters from letters, digits, `-`, `_` and `.`; no whitespace
+ * (including whitespace-only, leading or trailing whitespace). Values are
+ * never trimmed.
+ */
+export function validateServiceId(service: string): void {
+  if (service.length === 0) {
+    throw new SorobanError('service id must not be empty');
+  }
+  if (
+    service.length < MIN_SERVICE_ID_LENGTH ||
+    service.length > MAX_SERVICE_ID_LENGTH ||
+    !SERVICE_ID_PATTERN.test(service)
+  ) {
+    throw new SorobanError(
+      'service id must be 1-64 characters of ASCII letters, digits, "-", "_" or "." with no whitespace',
+    );
+  }
+}
+
 export interface CreateLeaseParams {
   service: string;
   calls: number;
@@ -328,9 +353,82 @@ function contractErrorCode(detail: string): number | null {
   return match?.[1] === undefined ? null : Number(match[1]);
 }
 
+function isTransientError(error: unknown): boolean {
+  if (error instanceof Error) {
+    const message = error.message.toLowerCase();
+    if (message.includes('timeout') || message.includes('econnrefused') || message.includes('enotfound')) {
+      return true;
+    }
+  }
+  if (typeof error === 'object' && error !== null) {
+    const status = (error as Record<string, unknown>).status;
+    if (typeof status === 'number' && (status === 429 || (status >= 500 && status < 600))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getRetryAfterSeconds(error: unknown): number | null {
+  if (typeof error === 'object' && error !== null) {
+    const retryAfter = (error as Record<string, unknown>).retryAfter;
+    if (typeof retryAfter === 'number') return retryAfter;
+    if (typeof retryAfter === 'string') {
+      const seconds = Number(retryAfter);
+      if (Number.isFinite(seconds) && seconds > 0) return seconds;
+      const date = new Date(retryAfter);
+      if (!Number.isNaN(date.getTime())) {
+        const delayMs = date.getTime() - Date.now();
+        if (delayMs > 0) return Math.ceil(delayMs / 1000);
+      }
+    }
+  }
+  return null;
+}
+
+interface RetryConfig {
+  maxAttempts: number;
+  initialDelayMs: number;
+  maxDelayMs: number;
+  backoffMultiplier: number;
+}
+
+const DEFAULT_RETRY_CONFIG: RetryConfig = {
+  maxAttempts: 5,
+  initialDelayMs: 100,
+  maxDelayMs: 10_000,
+  backoffMultiplier: 2,
+};
+
+async function withRetry<T>(
+  operation: () => Promise<T>,
+  sleep: (ms: number) => Promise<void>,
+  config: Partial<RetryConfig> = {},
+): Promise<T> {
+  const finalConfig = { ...DEFAULT_RETRY_CONFIG, ...config };
+  let lastError: unknown;
+  for (let attempt = 0; attempt < finalConfig.maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isTransientError(error)) throw error;
+      if (attempt === finalConfig.maxAttempts - 1) throw error;
+      lastError = error;
+      let delayMs = finalConfig.initialDelayMs * Math.pow(finalConfig.backoffMultiplier, attempt);
+      delayMs = Math.min(delayMs, finalConfig.maxDelayMs);
+      const retryAfterSeconds = getRetryAfterSeconds(error);
+      if (retryAfterSeconds !== null) {
+        delayMs = Math.min(retryAfterSeconds * 1000, finalConfig.maxDelayMs);
+      }
+      await sleep(delayMs);
+    }
+  }
+  throw lastError ?? new SorobanError('retry exhausted');
+}
+
 /**
  * Maps contract error codes to human-readable messages with actionable next steps.
- * See: https://github.com/KeyLease-Security/keylease-gateway#contract-reference
+ * See: https://github.com/KeyLease-Security/keylease-gateway/blob/main/docs/contract-errors.md
  */
 export interface ErrorMessage {
   /** Human-readable error summary. */
@@ -467,6 +565,11 @@ export class SorobanClient {
       );
     }
     const rpcUrl = env.KEYLEASE_RPC_URL ?? network.rpcUrl;
+    if (rpcUrl.trim().length === 0) {
+      throw new SorobanError('KEYLEASE_RPC_URL is not set: provide a valid Soroban RPC URL');
+    }
+    const contractVar =
+      env.KEYLEASE_CONTRACT_ID !== undefined ? 'KEYLEASE_CONTRACT_ID' : 'KEYLEASE_CONTRACT';
     const contractId = env.KEYLEASE_CONTRACT_ID ?? env.KEYLEASE_CONTRACT;
     if (!contractId) {
       throw new SorobanError(
@@ -474,7 +577,7 @@ export class SorobanClient {
       );
     }
     if (!StrKey.isValidContract(contractId)) {
-      throw new SorobanError(`KEYLEASE_CONTRACT_ID "${contractId}" is not a valid contract address`);
+      throw new SorobanError(`${contractVar} "${contractId}" is not a valid contract address`);
     }
 
     return new SorobanClient({
@@ -586,6 +689,7 @@ export class SorobanClient {
     service: string,
     pricePerCall: number,
   ): Promise<ServiceState> {
+    validateServiceId(service);
     if (!Number.isSafeInteger(pricePerCall) || pricePerCall <= 0) {
       throw new SorobanError(`price per call must be a positive integer, got ${pricePerCall}`);
     }
@@ -637,6 +741,7 @@ export class SorobanClient {
 
   /** Price of `calls` calls on `service`, in token smallest units. */
   async quote(service: string, calls: number): Promise<number> {
+    validateServiceId(service);
     if (!Number.isInteger(calls) || calls <= 0) {
       throw new SorobanError(`calls must be a positive integer, got ${calls}`);
     }
@@ -734,9 +839,10 @@ export class SorobanClient {
 }
 
 function validateLeaseParams(params: CreateLeaseParams): void {
-  if (!params.service || params.service.trim().length === 0) {
+  if (!params.service) {
     throw new SorobanError('service id must not be empty');
   }
+  validateServiceId(params.service);
   if (!Number.isInteger(params.calls) || params.calls <= 0) {
     throw new SorobanError(`calls must be a positive integer, got ${params.calls}`);
   }
